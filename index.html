@@ -377,6 +377,14 @@
     <input id="tmdbKey" type="text" autocomplete="off" spellcheck="false" placeholder="Paste your free TMDB key here">
     <div class="sub">Free from themoviedb.org, under Settings, then API. Either the short "API Key" or the long "Read Access Token" works. It is saved only in this browser.</div>
     <label class="chk"><input id="showAdult" type="checkbox"> Show 18+ titles</label>
+    <p class="set-h">Sync from Hobi (through Trakt)</p>
+    <label for="traktUser">Trakt username</label>
+    <input id="traktUser" type="text" autocomplete="off" spellcheck="false" placeholder="for example mohamed_azri_3ee554">
+    <label for="traktKey">Trakt Client ID</label>
+    <input id="traktKey" type="text" autocomplete="off" spellcheck="false" placeholder="Paste your Trakt Client ID here">
+    <div class="sub">Episodes you mark in Hobi go to Trakt, and the tracker picks them up every 30 minutes while it is open. Your Trakt profile must be public. The Client ID is saved only in this browser.</div>
+    <div class="row-btns"><button type="button" data-act="traktnow">Sync with Trakt now</button></div>
+    <div class="sub" id="traktMsg"></div>
     <p class="set-h">Your list</p>
     <div class="row-btns">
       <button type="button" data-act="import">Import a spreadsheet</button>
@@ -435,7 +443,7 @@ var store = {
   get: function (k, d) { try { var v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
 };
-var settings = Object.assign({ tmdbKey: '', showAdult: false }, store.get('rt.settings', {}));
+var settings = Object.assign({ tmdbKey: '', showAdult: false, traktUser: '', traktKey: '' }, store.get('rt.settings', {}));
 var list = store.get('rt.list', []);
 if (!Array.isArray(list)) list = [];
 var ui = Object.assign({ tab: 'home', range: 1, mangaCountry: 'JP', movieLang: 'ta', libKind: 'all', libStatus: 'all', libSort: 'title' },
@@ -1634,6 +1642,180 @@ function drawDetail(focusAct) {
 }
 function detailChanged(focusAct) { detail.dirty = true; detail.confirmRemove = false; drawDetail(focusAct); renderTabs(); }
 
+/* ---------- Trakt sync (Hobi -> Trakt -> here) ---------- */
+var TRAKT_URL = 'https://api.trakt.tv';
+var TRAKT_EVERY = 30 * 60 * 1000;
+var TVF = { TV: 1, TV_SHORT: 1, ONA: 1 };
+var trakt = Object.assign({ chains: {}, seasons: {}, lastAbs: {}, seen: {}, last: 0, msg: '' }, store.get('rt.trakt', {}));
+var traktRunning = false;
+function traktOn() { return !!((settings.traktUser || '').trim() && (settings.traktKey || '').trim()); }
+function traktSlug(u) { return String(u || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
+function traktSave() { store.set('rt.trakt', trakt); }
+async function tk(path) {
+  var r;
+  try {
+    r = await fetch(TRAKT_URL + path, { headers: { 'Content-Type': 'application/json', 'trakt-api-version': '2', 'trakt-api-key': (settings.traktKey || '').trim() } });
+  } catch (e) { throw new Error('Could not reach Trakt.'); }
+  if (r.status === 401 || r.status === 403) throw new Error('Trakt refused: check the Client ID, and that your Trakt profile is public.');
+  if (r.status === 404) throw new Error('Trakt does not know that username.');
+  if (r.status === 429) throw new Error('Trakt is limiting requests. It will try again later.');
+  if (!r.ok) throw new Error('Trakt error (code ' + r.status + ').');
+  return r.json();
+}
+function dateKey(n) { var d = (n && n.startDate) || {}; return (d.year || 9999) * 10000 + (d.month || 13) * 100 + (d.day || 32); }
+function pickRel(edges, type) {
+  var e = edges.filter(function (x) { return x.relationType === type && x.node && x.node.type === 'ANIME' && TVF[x.node.format]; });
+  e.sort(function (a, b) { return dateKey(a.node) - dateKey(b.node); });
+  return type === 'PREQUEL' ? e[e.length - 1] : e[0];
+}
+async function aniRel(id) {
+  var d = await al('query($id:Int){Media(id:$id){id relations{edges{relationType node{' + MEDIA_FIELDS + '}}}}}', { id: id }, { wait: true });
+  return (d.Media && d.Media.relations && d.Media.relations.edges) || [];
+}
+async function aniFind(title, year, movie) {
+  var d = await al('query($s:String){Page(perPage:6){media(search:$s,type:ANIME,sort:SEARCH_MATCH){' + MEDIA_FIELDS + ' synonyms}}}', { s: title }, { wait: true });
+  var best = null, bv = -9;
+  (d.Page.media || []).forEach(function (m) {
+    var sc = matchScore(title, m), my = m.startDate && m.startDate.year, yd = (year && my) ? Math.abs(my - year) : 0;
+    var fOk = movie ? m.format === 'MOVIE' : !!TVF[m.format];
+    var v = sc + (yd <= 1 ? 0.25 : -0.4) + (fOk ? 0.1 : -0.1);
+    if (v > bv) { bv = v; best = { m: m, s: sc, yd: yd, fOk: fOk }; }
+  });
+  return best && best.s >= 0.8 && best.yd <= 1 && best.fOk ? best.m : null;
+}
+async function traktChain(show) {
+  var tid = String(show.ids.trakt);
+  if (trakt.chains[tid] === null) return null;           // known: not an anime
+  if (trakt.chains[tid]) return trakt.chains[tid];
+  var m = await aniFind(show.title, show.year, false);
+  if (!m) { trakt.chains[tid] = null; return null; }
+  for (var i = 0; i < 6; i++) {                           // matched a later season: walk back to the first
+    var my = m.startDate && m.startDate.year;
+    if (!(show.year && my && my > show.year + 1)) break;
+    await sleep(800);
+    var p = pickRel(await aniRel(m.id), 'PREQUEL');
+    if (!p) break;
+    m = p.node;
+  }
+  trakt.chains[tid] = [m.id];
+  return trakt.chains[tid];
+}
+async function traktSeasonSizes(tid) {
+  var c = trakt.seasons[tid];
+  if (c && Date.now() - c.at < 7 * 86400000) return c.sizes;
+  var arr = await tk('/shows/' + tid + '/seasons?extended=full');
+  var sizes = {};
+  (arr || []).forEach(function (x) { sizes[x.number] = x.aired_episodes || x.episode_count || 0; });
+  trakt.seasons[tid] = { at: Date.now(), sizes: sizes };
+  return sizes;
+}
+function traktSet(m, p, full) {
+  var id = 'al-' + m.id, it = findItem(id);
+  var want = full && m.status === 'FINISHED' ? 'completed' : 'current';
+  if (!it) {
+    it = addToLibrary(alEntry(m), want);
+    it.progress = p; it.status = want; it.updatedAt = Date.now();
+    return 1;
+  }
+  if (it.status === 'dropped' || p <= (it.progress || 0)) return 0;
+  it.progress = p;
+  if (it.status !== 'completed' && (want === 'completed' || it.status === 'planning' || it.status === 'paused')) it.status = want;
+  it.updatedAt = Date.now();
+  return 1;
+}
+async function traktApplyShow(show, absolute) {
+  var chain = await traktChain(show);
+  if (!chain) return 0;
+  var media = {}, rem = absolute, i = 0, changes = 0;
+  var need = chain.slice(0, 50);
+  var d = await al(BATCH_Q, { ids: need }, { wait: true });
+  (d.Page.media || []).forEach(function (m) { media[m.id] = m; });
+  while (rem > 0 && i < 30) {
+    if (i >= chain.length) {
+      await sleep(800);
+      var n = pickRel(await aniRel(chain[chain.length - 1]), 'SEQUEL');
+      if (!n) break;
+      chain.push(n.node.id);
+      media[n.node.id] = n.node;
+    }
+    var m = media[chain[i]];
+    if (!m) break;
+    var e = m.status === 'NOT_YET_RELEASED' ? 0 : m.status === 'RELEASING'
+      ? (m.nextAiringEpisode ? m.nextAiringEpisode.episode - 1 : (m.episodes || rem)) : (m.episodes || rem);
+    var p = Math.min(rem, e);
+    if (p > 0) changes += traktSet(m, p, p === e);
+    rem -= p;
+    i++;
+  }
+  return changes;
+}
+async function traktSync(manual) {
+  if (traktRunning || !traktOn()) return;
+  traktRunning = true;
+  var slug = traktSlug(settings.traktUser), changes = 0, errors = [];
+  try {
+    var hist = await tk('/users/' + slug + '/history?limit=25');
+    var latest = {};                                       // show -> furthest episode in recent history
+    (hist || []).forEach(function (h) {
+      if (h.type === 'episode' && h.show && h.episode && h.episode.season > 0) {
+        var k = String(h.show.ids.trakt), cur = latest[k];
+        if (!cur || h.episode.season > cur.s || (h.episode.season === cur.s && h.episode.number > cur.e)) latest[k] = { show: h.show, s: h.episode.season, e: h.episode.number };
+      } else if (h.type === 'movie' && h.movie && h.movie.ids && h.movie.ids.tmdb) {
+        var id = 'tm-' + h.movie.ids.tmdb, it = findItem(id);
+        if (!it) { it = addToLibrary({ id: id, src: 'tm', kind: 'movie', title: h.movie.title, sub: 'Movie', img: null, thumb: null,
+          url: 'https://www.themoviedb.org/movie/' + h.movie.ids.tmdb, rd: '', overview: '', year: h.movie.year || null }, 'completed'); changes++; }
+        else if (it.status !== 'completed') { it.status = 'completed'; it.updatedAt = Date.now(); changes++; }
+      }
+    });
+    var keys = Object.keys(latest);
+    for (var i = 0; i < keys.length; i++) {
+      var L = latest[keys[i]];
+      try {
+        var sizes = await traktSeasonSizes(keys[i]);
+        var abs = L.e;
+        for (var s = 1; s < L.s; s++) abs += sizes[s] || 0;
+        if (trakt.lastAbs[keys[i]] === abs) continue;       // nothing new for this show
+        changes += await traktApplyShow(L.show, abs);
+        trakt.lastAbs[keys[i]] = abs;
+      } catch (e) { errors.push(L.show.title + ': ' + e.message); }
+      await sleep(600);
+    }
+    var wl = await tk('/users/' + slug + '/watchlist?sort_by=added&sort_how=desc&limit=25');
+    for (var j = 0; j < (wl || []).length; j++) {
+      var w = wl[j], obj = w.show || w.movie;
+      if (!obj) continue;
+      var key = w.type + ':' + obj.ids.trakt;
+      if (trakt.seen[key]) continue;
+      try {
+        if (w.type === 'show') {
+          var m = await aniFind(obj.title, obj.year, false);
+          if (m && !findItem('al-' + m.id)) { addToLibrary(alEntry(m), 'planning'); changes++; }
+        } else if (w.type === 'movie' && obj.ids.tmdb) {
+          var am = await aniFind(obj.title, obj.year, true);
+          if (am) { if (!findItem('al-' + am.id)) { addToLibrary(alEntry(am), 'planning'); changes++; } }
+          else if (!findItem('tm-' + obj.ids.tmdb)) {
+            addToLibrary({ id: 'tm-' + obj.ids.tmdb, src: 'tm', kind: 'movie', title: obj.title, sub: 'Movie', img: null, thumb: null,
+              url: 'https://www.themoviedb.org/movie/' + obj.ids.tmdb, rd: '', overview: '', year: obj.year || null }, 'planning');
+            changes++;
+          }
+        }
+        trakt.seen[key] = 1;
+      } catch (e) { errors.push(obj.title + ': ' + e.message); }
+      await sleep(600);
+    }
+  } catch (e) { errors.push(e.message); }
+  trakt.last = Date.now();
+  trakt.msg = (errors.length ? 'Trakt sync had a problem: ' + errors[0] : 'Last Trakt sync ' + fmtTime(new Date()) + ': ' +
+    (changes ? changes + (changes === 1 ? ' update.' : ' updates.') : 'nothing new.'));
+  traktSave();
+  saveList();
+  traktRunning = false;
+  var tm = $('traktMsg'); if (tm) tm.textContent = trakt.msg;
+  if (changes) { toast('Trakt: ' + changes + (changes === 1 ? ' update' : ' updates') + ' from Hobi.'); if (!detail.open) render(); }
+  else if (manual) toast(errors.length ? trakt.msg : 'Trakt: nothing new.');
+}
+function traktAuto() { if (traktOn() && Date.now() - (trakt.last || 0) > TRAKT_EVERY) traktSync(false); }
+
 /* ---------- main render ---------- */
 async function render() {
   var token = ++renderToken;
@@ -1676,6 +1858,7 @@ async function refreshAll(manual) {
   var t = fmtTime(new Date());
   setStatus(errors.length ? 'Problem at ' + t + ': ' + errors[0] : 'Updated ' + t + '. Refreshes every 5 minutes while open.');
   runSequelCheck(false);
+  traktAuto();
 }
 function tickCountdowns() {
   var els = document.querySelectorAll('.cd');
@@ -1771,6 +1954,11 @@ document.addEventListener('click', function (ev) {
     }
     case 'icommit': commitImport(); return;
     case 'backup': downloadBackup(); return;
+    case 'traktnow':
+      if (!traktOn()) { toast('Add your Trakt username and Client ID, then press Save first.'); return; }
+      $('traktMsg').textContent = 'Syncing…';
+      traktSync(true);
+      return;
     case 'restore': $('restoreFile').click(); return;
     case 'close': closeDetail(); return;
     case 'dadd':
@@ -1876,12 +2064,19 @@ $('refreshBtn').addEventListener('click', function () { refreshAll(true); });
 $('settingsBtn').addEventListener('click', function () {
   $('tmdbKey').value = settings.tmdbKey || '';
   $('showAdult').checked = !!settings.showAdult;
+  $('traktUser').value = settings.traktUser || '';
+  $('traktKey').value = settings.traktKey || '';
+  $('traktMsg').textContent = trakt.msg || (traktOn() ? '' : 'Not connected yet.');
   $('settings').classList.add('open');
 });
 $('settingsCancel').addEventListener('click', function () { $('settings').classList.remove('open'); });
 $('settingsSave').addEventListener('click', function () {
   settings.tmdbKey = $('tmdbKey').value.trim();
   settings.showAdult = $('showAdult').checked;
+  var tu = $('traktUser').value.trim(), tkey = $('traktKey').value.trim();
+  if (tu !== settings.traktUser || tkey !== settings.traktKey) trakt.last = 0;   // new account: sync straight away
+  settings.traktUser = tu;
+  settings.traktKey = tkey;
   store.set('rt.settings', settings);
   $('settings').classList.remove('open');
   if (!settings.showAdult && ui.tab === 'adult') ui.tab = 'home';
