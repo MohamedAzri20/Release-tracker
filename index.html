@@ -1054,15 +1054,66 @@ async function alBrowse(key, args, vars, types) {
   var d = await alCached(key, 'query(' + types + '){Page(perPage:30){media(' + args + '){' + MEDIA_FIELDS + '}}}', vars);
   return (d.Page.media || []).map(alEntry);
 }
+var ADULT_VIEWS = [['new', 'New and upcoming'], ['popular', 'Popular'], ['top', 'Top rated'], ['season', 'This season'], ['year', 'By year']];
+var ADULT_GENRES = ['Romance', 'Comedy', 'Fantasy', 'Drama', 'Supernatural', 'Slice of Life', 'Mystery', 'Psychological', 'Sci-Fi', 'Horror', 'Action', 'Ecchi'];
+var ADULT_PER = 40;
+function seasonRange(d) {
+  var q = Math.floor(d.getMonth() / 3), y = d.getFullYear();
+  var names = ['Winter', 'Spring', 'Summer', 'Fall'];
+  return { name: names[q] + ' ' + y, from: y * 10000 + q * 300 + 99, to: y * 10000 + (q * 3 + 3) * 100 + 32 };
+}
+async function adultPages(key, args, vars, types, pages) {
+  var all = [], more = false;
+  for (var p = 1; p <= pages; p++) {
+    var d = await alCached(key + ':' + p, 'query(' + types + '$p:Int){Page(page:$p,perPage:' + ADULT_PER + '){pageInfo{hasNextPage} media(' + args + '){' + MEDIA_FIELDS + '}}}',
+      Object.assign({ p: p }, vars));
+    all = all.concat((d.Page.media || []).map(alEntry));
+    more = !!(d.Page.pageInfo && d.Page.pageInfo.hasNextPage);
+    if (!more) break;
+  }
+  return { entries: all, more: more };
+}
 async function renderAdult() {
-  var today = new Date();
-  var recent = await alBrowse('adult:recent', 'type:ANIME,isAdult:true,sort:START_DATE_DESC,startDate_lesser:$to,startDate_greater:$from',
-    { to: fuzzyInt(addDays(today, 1)), from: fuzzyInt(addDays(today, -180)) }, '$to:FuzzyDateInt,$from:FuzzyDateInt');
-  var upcoming = await alBrowse('adult:upcoming', 'type:ANIME,isAdult:true,status:NOT_YET_RELEASED,sort:START_DATE,startDate_greater:$from',
-    { from: fuzzyInt(addDays(today, -1)) }, '$from:FuzzyDateInt');
-  return '<div class="note">Release dates for 18+ titles are often added late or left blank on AniList, so this section has gaps.</div>' +
-    gridSection('Upcoming', upcoming, 'No upcoming titles with a date listed.') +
-    gridSection('Released in the last 6 months', recent, 'Nothing listed.');
+  var view = ui.adultView || 'new', genre = ui.adultGenre || '', pages = ui.adultPages || 1;
+  var thisYear = new Date().getFullYear(), year = ui.adultYear || thisYear;
+  var tools = '<div class="tools">' + ADULT_VIEWS.map(function (v) {
+    return '<button type="button" data-adultview="' + v[0] + '" class="' + (view === v[0] ? 'on' : '') + '">' + v[1] + '</button>';
+  }).join('') + '</div>';
+  if (view !== 'new') {
+    var years = [];
+    for (var y = thisYear + 1; y >= 1984; y--) years.push(y);
+    tools += '<div class="tools lib-tools"><select id="adultGenre" aria-label="Genre"><option value="">All genres</option>' +
+      ADULT_GENRES.map(function (g) { return '<option' + (g === genre ? ' selected' : '') + '>' + esc(g) + '</option>'; }).join('') + '</select>' +
+      (view === 'year' ? '<select id="adultYear" aria-label="Year">' + years.map(function (y) {
+        return '<option' + (y === year ? ' selected' : '') + '>' + y + '</option>'; }).join('') + '</select>' : '') + '</div>';
+  }
+  if (view === 'new') {
+    var today = new Date();
+    var recent = await alBrowse('adult:recent', 'type:ANIME,isAdult:true,sort:START_DATE_DESC,startDate_lesser:$to,startDate_greater:$from',
+      { to: fuzzyInt(addDays(today, 1)), from: fuzzyInt(addDays(today, -180)) }, '$to:FuzzyDateInt,$from:FuzzyDateInt');
+    var upcoming = await alBrowse('adult:upcoming', 'type:ANIME,isAdult:true,status:NOT_YET_RELEASED,sort:START_DATE,startDate_greater:$from',
+      { from: fuzzyInt(addDays(today, -1)) }, '$from:FuzzyDateInt');
+    return tools + '<div class="note">Release dates for 18+ titles are often added late or left blank on AniList, so this section has gaps. ' +
+      'Use Popular, Top rated or By year to browse the full catalogue.</div>' +
+      gridSection('Upcoming', upcoming, 'No upcoming titles with a date listed.') +
+      gridSection('Released in the last 6 months', recent, 'Nothing listed.');
+  }
+  var args = 'type:ANIME,isAdult:true', vars = {}, types = '', title, gkey = genre ? ':' + genre : '';
+  if (genre) { args += ',genre:$g'; vars.g = genre; types += '$g:String,'; }
+  if (view === 'popular') { args += ',sort:POPULARITY_DESC'; title = 'Most popular'; }
+  else if (view === 'top') { args += ',sort:SCORE_DESC,averageScore_greater:1'; title = 'Top rated'; }
+  else if (view === 'season') {
+    var s = seasonRange(new Date());
+    args += ',sort:START_DATE_DESC,startDate_greater:$from,startDate_lesser:$to'; vars.from = s.from; vars.to = s.to;
+    types += '$from:FuzzyDateInt,$to:FuzzyDateInt,'; title = s.name; gkey += ':' + s.from;
+  } else {
+    args += ',sort:POPULARITY_DESC,startDate_greater:$from,startDate_lesser:$to'; vars.from = (year - 1) * 10000 + 1232; vars.to = year * 10000 + 1232;
+    types += '$from:FuzzyDateInt,$to:FuzzyDateInt,'; title = 'Released in ' + year; gkey += ':' + year;
+  }
+  if (genre) title += ', ' + genre;
+  var r = await adultPages('adult:' + view + gkey, args, vars, types, pages);
+  return tools + gridSection(title, r.entries, view === 'season' ? 'Nothing dated in this season yet.' : 'Nothing found for this filter.') +
+    (r.more ? '<div class="more"><button type="button" data-act="adultmore">Load ' + ADULT_PER + ' more</button></div>' : '');
 }
 async function renderManga() {
   var c = ui.mangaCountry === 'CN' ? 'CN' : 'JP';
@@ -1817,6 +1868,9 @@ async function traktSync(manual) {
 function traktAuto() { if (traktOn() && Date.now() - (trakt.last || 0) > TRAKT_EVERY) traktSync(false); }
 
 /* ---------- main render ---------- */
+function viewKey() {
+  return ui.tab + ':' + ui.range + ui.mangaCountry + ui.movieLang + (ui.tab === 'adult' ? ':' + (ui.adultView || 'new') + (ui.adultGenre || '') + (ui.adultYear || '') : '');
+}
 async function render() {
   var token = ++renderToken;
   var view = $('view');
@@ -1826,7 +1880,7 @@ async function render() {
   if (ui.tab === 'home' || ui.tab === 'library' || ui.tab === 'import') {
     html = ui.tab === 'home' ? renderHome() : ui.tab === 'library' ? renderLibrary() : renderImport();
   } else {
-    var key = ui.tab + ':' + ui.range + ui.mangaCountry + ui.movieLang;
+    var key = viewKey();
     if (view.dataset.tab !== key) view.innerHTML = '<div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div>';
     try {
       if (ui.tab === 'anime') html = await renderAnime();
@@ -1841,7 +1895,7 @@ async function render() {
     if (token !== renderToken) return;   // the user moved to another tab meanwhile
   }
   view.innerHTML = html;
-  view.dataset.tab = ui.tab + ':' + ui.range + ui.mangaCountry + ui.movieLang;
+  view.dataset.tab = viewKey();
   if (focusId) {
     var f = $(focusId);
     if (f && view.contains(f)) {
@@ -1870,6 +1924,7 @@ function tickCountdowns() {
 }
 function setTab(tab) {
   ui.tab = tab;
+  ui.adultPages = 1;
   store.set('rt.ui', ui);
   window.scrollTo(0, 0);
   render();
@@ -1891,6 +1946,7 @@ document.addEventListener('click', function (ev) {
   if (btn.dataset.range) { ui.range = Number(btn.dataset.range); store.set('rt.ui', ui); render(); return; }
   if (btn.dataset.country) { ui.mangaCountry = btn.dataset.country; store.set('rt.ui', ui); render(); return; }
   if (btn.dataset.lang) { ui.movieLang = btn.dataset.lang; store.set('rt.ui', ui); render(); return; }
+  if (btn.dataset.adultview) { ui.adultView = btn.dataset.adultview; ui.adultPages = 1; store.set('rt.ui', ui); render(); return; }
   if (btn.dataset.libkind) { ui.libKind = btn.dataset.libkind; ui.libStatus = 'all'; libLimit = PAGE; store.set('rt.ui', ui); render(); return; }
   if (btn.dataset.libstatus) { ui.libStatus = btn.dataset.libstatus; libLimit = PAGE; store.set('rt.ui', ui); render(); return; }
 
@@ -1921,6 +1977,11 @@ document.addEventListener('click', function (ev) {
       if (!it) return;
       setProgress(it, (it.progress || 0) + 1);
       toast(it.title + ': ' + progressText(it) + '.');
+      render();
+      return;
+    case 'adultmore':
+      ui.adultPages = (ui.adultPages || 1) + 1;
+      btn.disabled = true; btn.textContent = 'Loading…';
       render();
       return;
     case 'more':
@@ -2015,6 +2076,11 @@ document.addEventListener('change', function (ev) {
   } else if (t.dataset.act === 'iinc') {
     var row = t.closest('.irow');
     if (row && imp) { imp.rows[Number(row.dataset.i)].include = t.checked; $('impBar').innerHTML = impBarHtml(); }
+  } else if (t.id === 'adultGenre' || t.id === 'adultYear') {
+    if (t.id === 'adultGenre') ui.adultGenre = t.value; else ui.adultYear = Number(t.value);
+    ui.adultPages = 1;
+    store.set('rt.ui', ui);
+    render();
   } else if (t.id === 'libSort') {
     ui.libSort = t.value;
     store.set('rt.ui', ui);
