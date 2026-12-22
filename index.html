@@ -1089,16 +1089,16 @@ async function renderAdult() {
   }
   if (view === 'new') {
     var today = new Date();
-    var recent = await alBrowse('adult:recent', 'type:ANIME,isAdult:true,sort:START_DATE_DESC,startDate_lesser:$to,startDate_greater:$from',
+    var recent = await alBrowse('adult:recent', 'type:ANIME,isAdult:true,tag_not_in:["Boys\' Love"],sort:START_DATE_DESC,startDate_lesser:$to,startDate_greater:$from',
       { to: fuzzyInt(addDays(today, 1)), from: fuzzyInt(addDays(today, -180)) }, '$to:FuzzyDateInt,$from:FuzzyDateInt');
-    var upcoming = await alBrowse('adult:upcoming', 'type:ANIME,isAdult:true,status:NOT_YET_RELEASED,sort:START_DATE,startDate_greater:$from',
+    var upcoming = await alBrowse('adult:upcoming', 'type:ANIME,isAdult:true,tag_not_in:["Boys\' Love"],status:NOT_YET_RELEASED,sort:START_DATE,startDate_greater:$from',
       { from: fuzzyInt(addDays(today, -1)) }, '$from:FuzzyDateInt');
     return tools + '<div class="note">Release dates for 18+ titles are often added late or left blank on AniList, so this section has gaps. ' +
       'Use Popular, Top rated or By year to browse the full catalogue.</div>' +
       gridSection('Upcoming', upcoming, 'No upcoming titles with a date listed.') +
       gridSection('Released in the last 6 months', recent, 'Nothing listed.');
   }
-  var args = 'type:ANIME,isAdult:true', vars = {}, types = '', title, gkey = genre ? ':' + genre : '';
+  var args = 'type:ANIME,isAdult:true,tag_not_in:["Boys\' Love"]', vars = {}, types = '', title, gkey = genre ? ':' + genre : '';
   if (genre) { args += ',genre:$g'; vars.g = genre; types += '$g:String,'; }
   if (view === 'popular') { args += ',sort:POPULARITY_DESC'; title = 'Most popular'; }
   else if (view === 'top') { args += ',sort:SCORE_DESC,averageScore_greater:1'; title = 'Top rated'; }
